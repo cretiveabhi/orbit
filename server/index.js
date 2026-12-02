@@ -7,13 +7,13 @@ require('dotenv').config();
 const app = express();
 const PORT = process.env.PORT || 4000;
 
-// Supabase connection using the publishable key
+// Normal Supabase client
 const supabase = createClient(
   process.env.SUPABASE_URL,
   process.env.SUPABASE_PUBLISHABLE_KEY
 );
 
-// Admin connection — secret key stays on the backend only
+// Secure admin client (backend only)
 const supabaseAdmin = process.env.SUPABASE_SERVICE_ROLE_KEY
   ? createClient(
       process.env.SUPABASE_URL,
@@ -27,7 +27,6 @@ const supabaseAdmin = process.env.SUPABASE_SERVICE_ROLE_KEY
     )
   : null;
 
-// Middleware
 app.use(cors());
 app.use(express.json());
 
@@ -39,7 +38,7 @@ app.get('/', (req, res) => {
   });
 });
 
-// Health check route
+// Health check
 app.get('/api/health', (req, res) => {
   res.json({
     success: true,
@@ -52,7 +51,7 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-// Test Supabase database connection
+// Database test
 app.get('/api/db-test', async (req, res) => {
   try {
     const { data, error } = await supabase
@@ -68,27 +67,28 @@ app.get('/api/db-test', async (req, res) => {
       records: data,
     });
   } catch (error) {
-    console.error('Supabase error:', error.message);
+    console.error('Database error:', error.message);
 
     res.status(500).json({
       success: false,
       message: 'Database connection test failed',
-      error: error.message,
     });
   }
 });
 
-// Invite a member to a workspace
+// Send workspace invitation
 app.post('/api/invitations', async (req, res) => {
+  let invitationRecordId = null;
+
   try {
     if (!supabaseAdmin) {
       return res.status(500).json({
         success: false,
-        message: 'Invitation service is not configured on the server.',
+        message: 'Invitation service is not configured.',
       });
     }
 
-    // Verify the logged-in user
+    // Authenticate the requester
     const authHeader = req.headers.authorization;
 
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -115,19 +115,35 @@ app.post('/api/invitations', async (req, res) => {
 
     if (
       typeof email !== 'string' ||
-      !email.trim() ||
       typeof workspaceId !== 'string' ||
+      !email.trim() ||
       !workspaceId.trim()
     ) {
       return res.status(400).json({
         success: false,
-        message: 'A valid email and workspace ID are required.',
+        message: 'Valid email and workspace ID are required.',
       });
     }
 
     const normalizedEmail = email.trim().toLowerCase();
 
-    // Check that the requester is an owner of this workspace
+    const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+    if (!emailPattern.test(normalizedEmail)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please enter a valid email address.',
+      });
+    }
+
+    if (normalizedEmail === user.email?.toLowerCase()) {
+      return res.status(400).json({
+        success: false,
+        message: 'You cannot invite yourself.',
+      });
+    }
+
+    // Verify workspace ownership
     const { data: membership, error: membershipError } =
       await supabaseAdmin
         .from('workspace_members')
@@ -145,7 +161,33 @@ app.post('/api/invitations', async (req, res) => {
       });
     }
 
-    // Send the invitation email
+    // Save invitation before sending email
+    const { data: invitationRecord, error: recordError } =
+      await supabaseAdmin
+        .from('workspace_invitations')
+        .insert({
+          email: normalizedEmail,
+          workspace_id: workspaceId,
+          invited_by: user.id,
+          status: 'pending',
+        })
+        .select('id')
+        .single();
+
+    if (recordError) {
+      if (recordError.code === '23505') {
+        return res.status(409).json({
+          success: false,
+          message: 'A pending invitation already exists for this email.',
+        });
+      }
+
+      throw recordError;
+    }
+
+    invitationRecordId = invitationRecord.id;
+
+    // Send Supabase invitation email
     const { data: invitation, error: invitationError } =
       await supabaseAdmin.auth.admin.inviteUserByEmail(
         normalizedEmail,
@@ -154,32 +196,39 @@ app.post('/api/invitations', async (req, res) => {
             invited_workspace_id: workspaceId,
             invited_by: user.id,
           },
-          ...(process.env.APP_URL
-            ? {
-                redirectTo: process.env.APP_URL,
-              }
-            : {}),
+          redirectTo: process.env.APP_URL,
         }
       );
 
-    if (invitationError) throw invitationError;
+    if (invitationError) {
+      throw invitationError;
+    }
 
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
       message: 'Invitation email sent successfully.',
       invitedUserId: invitation.user?.id,
     });
+
   } catch (error) {
     console.error('Invitation error:', error.message);
 
-    res.status(500).json({
+    // Remove pending record if sending the email failed
+    if (invitationRecordId && supabaseAdmin) {
+      await supabaseAdmin
+        .from('workspace_invitations')
+        .delete()
+        .eq('id', invitationRecordId);
+    }
+
+    return res.status(500).json({
       success: false,
       message: error.message || 'Unable to send invitation.',
     });
   }
 });
 
-// Handle unknown routes
+// Unknown routes
 app.use((req, res) => {
   res.status(404).json({
     success: false,
