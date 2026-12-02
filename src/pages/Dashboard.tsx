@@ -5,6 +5,7 @@ import KanbanBoard, {
   type BoardTask,
   type TaskStatus,
 } from './KanbanBoard'
+import TeamManagement from '../components/TeamManagement'
 import {
   Orbit,
   LayoutDashboard,
@@ -1313,68 +1314,13 @@ export default function Dashboard() {
                   </p>
 
                   {activeNav === 'Team' && (
-                    <div style={{ width: '100%', marginTop: 30 }}>
-                      <div className="projects-overview-grid">
-                        <div className="projects-overview-card">
-                          <span>Total team members</span>
-                          <strong>{workspaceMembers.length}</strong>
-                          <small>Real workspace members</small>
-                        </div>
-
-                        <div className="projects-overview-card">
-                          <span>Workspace owners</span>
-                          <strong>
-                            {
-                              workspaceMembers.filter(
-                                (member) =>
-                                  member.role.toLowerCase() === 'owner'
-                              ).length
-                            }
-                          </strong>
-                          <small>Workspace ownership</small>
-                        </div>
-                      </div>
-
-                      {workspaceMembers.length > 0 ? (
-                        <div className="sample-team-grid">
-                          {workspaceMembers.map((member) => {
-                            const initials = member.name
-                              .split(' ')
-                              .map((part) => part[0])
-                              .join('')
-                              .slice(0, 2)
-                              .toUpperCase()
-
-                            return (
-                              <div
-                                className="sample-member-card"
-                                key={member.id}
-                              >
-                                <Avatar
-                                  initials={initials}
-                                  color={member.color}
-                                />
-
-                                <div>
-                                  <strong>{member.name}</strong>
-                                  <span>{member.role}</span>
-                                </div>
-                              </div>
-                            )
-                          })}
-                        </div>
-                      ) : (
-                        <div className="projects-empty-state">
-                          <Users size={30} />
-                          <h3>No team members yet</h3>
-                          <p>
-                            Your workspace members will appear here when they
-                            join.
-                          </p>
-                        </div>
-                      )}
-                    </div>
-                  )}
+  <div style={{ width: '100%', marginTop: 30 }}>
+    <TeamManagement
+      workspaceId={workspaceId}
+      workspaceMembers={workspaceMembers}
+    />
+  </div>
+)}
 
                   {activeNav === 'My Tasks' && (
                     <div className="placeholder-task-list">
