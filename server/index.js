@@ -7,13 +7,11 @@ require('dotenv').config();
 const app = express();
 const PORT = process.env.PORT || 4000;
 
-// Normal Supabase client
 const supabase = createClient(
   process.env.SUPABASE_URL,
   process.env.SUPABASE_PUBLISHABLE_KEY
 );
 
-// Secure admin client (backend only)
 const supabaseAdmin = process.env.SUPABASE_SERVICE_ROLE_KEY
   ? createClient(
       process.env.SUPABASE_URL,
@@ -29,6 +27,41 @@ const supabaseAdmin = process.env.SUPABASE_SERVICE_ROLE_KEY
 
 app.use(cors());
 app.use(express.json());
+
+// Verify that the request has a valid logged-in user
+async function authenticateUser(req, res, next) {
+  try {
+    const authHeader = req.headers.authorization;
+
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authentication required.',
+      });
+    }
+
+    const token = authHeader.split(' ')[1];
+
+    const { data, error } = await supabase.auth.getUser(token);
+
+    if (error || !data.user) {
+      return res.status(401).json({
+        success: false,
+        message: 'Your login session is invalid or expired.',
+      });
+    }
+
+    req.user = data.user;
+    next();
+  } catch (error) {
+    console.error('Authentication error:', error.message);
+
+    return res.status(401).json({
+      success: false,
+      message: 'Unable to verify your login session.',
+    });
+  }
+}
 
 // Welcome route
 app.get('/', (req, res) => {
@@ -61,7 +94,7 @@ app.get('/api/db-test', async (req, res) => {
 
     if (error) throw error;
 
-    res.json({
+    return res.json({
       success: true,
       message: 'Orbit is connected to Supabase!',
       records: data,
@@ -69,15 +102,15 @@ app.get('/api/db-test', async (req, res) => {
   } catch (error) {
     console.error('Database error:', error.message);
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
-      message: 'Database connection test failed',
+      message: 'Database connection test failed.',
     });
   }
 });
 
 // Send workspace invitation
-app.post('/api/invitations', async (req, res) => {
+app.post('/api/invitations', authenticateUser, async (req, res) => {
   let invitationRecordId = null;
 
   try {
@@ -88,29 +121,7 @@ app.post('/api/invitations', async (req, res) => {
       });
     }
 
-    // Authenticate the requester
-    const authHeader = req.headers.authorization;
-
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return res.status(401).json({
-        success: false,
-        message: 'Authentication required.',
-      });
-    }
-
-    const token = authHeader.split(' ')[1];
-
-    const { data: authData, error: authError } =
-      await supabase.auth.getUser(token);
-
-    if (authError || !authData.user) {
-      return res.status(401).json({
-        success: false,
-        message: 'Invalid or expired login session.',
-      });
-    }
-
-    const user = authData.user;
+    const user = req.user;
     const { email, workspaceId } = req.body;
 
     if (
@@ -126,6 +137,7 @@ app.post('/api/invitations', async (req, res) => {
     }
 
     const normalizedEmail = email.trim().toLowerCase();
+    const normalizedWorkspaceId = workspaceId.trim();
 
     const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -136,7 +148,7 @@ app.post('/api/invitations', async (req, res) => {
       });
     }
 
-    if (normalizedEmail === user.email?.toLowerCase()) {
+    if (normalizedEmail === user.email?.trim().toLowerCase()) {
       return res.status(400).json({
         success: false,
         message: 'You cannot invite yourself.',
@@ -148,7 +160,7 @@ app.post('/api/invitations', async (req, res) => {
       await supabaseAdmin
         .from('workspace_members')
         .select('role')
-        .eq('workspace_id', workspaceId)
+        .eq('workspace_id', normalizedWorkspaceId)
         .eq('user_id', user.id)
         .maybeSingle();
 
@@ -161,13 +173,67 @@ app.post('/api/invitations', async (req, res) => {
       });
     }
 
-    // Save invitation before sending email
+    // Check whether the invited email already has an Orbit account
+    let alreadyRegistered = null;
+    let page = 1;
+
+    while (!alreadyRegistered) {
+      const { data: usersData, error: usersError } =
+        await supabaseAdmin.auth.admin.listUsers({
+          page,
+          perPage: 1000,
+        });
+
+      if (usersError) throw usersError;
+
+      const users = usersData?.users || [];
+
+      alreadyRegistered = users.find(
+        (account) =>
+          account.email?.trim().toLowerCase() === normalizedEmail
+      );
+
+      if (alreadyRegistered || users.length < 1000) {
+        break;
+      }
+
+      page++;
+    }
+
+    if (alreadyRegistered) {
+      const { data: existingMembership, error: existingMembershipError } =
+        await supabaseAdmin
+          .from('workspace_members')
+          .select('user_id')
+          .eq('workspace_id', normalizedWorkspaceId)
+          .eq('user_id', alreadyRegistered.id)
+          .maybeSingle();
+
+      if (existingMembershipError) {
+        throw existingMembershipError;
+      }
+
+      if (existingMembership) {
+        return res.status(409).json({
+          success: false,
+          message: 'This person is already a member of your workspace.',
+        });
+      }
+
+      return res.status(409).json({
+        success: false,
+        message:
+          'This email already has an Orbit account. Existing-account invitations are not supported yet.',
+      });
+    }
+
+    // Save the invitation in Supabase
     const { data: invitationRecord, error: recordError } =
       await supabaseAdmin
         .from('workspace_invitations')
         .insert({
           email: normalizedEmail,
-          workspace_id: workspaceId,
+          workspace_id: normalizedWorkspaceId,
           invited_by: user.id,
           status: 'pending',
         })
@@ -187,16 +253,24 @@ app.post('/api/invitations', async (req, res) => {
 
     invitationRecordId = invitationRecord.id;
 
-    // Send Supabase invitation email
+    // Send invitation email to the dedicated acceptance page
+    const appUrl = process.env.APP_URL?.replace(/\/+$/, '');
+
+    if (!appUrl) {
+      throw new Error(
+        'APP_URL is missing from backend environment variables.'
+      );
+    }
+
     const { data: invitation, error: invitationError } =
       await supabaseAdmin.auth.admin.inviteUserByEmail(
         normalizedEmail,
         {
           data: {
-            invited_workspace_id: workspaceId,
+            invited_workspace_id: normalizedWorkspaceId,
             invited_by: user.id,
           },
-          redirectTo: process.env.APP_URL,
+          redirectTo: `${appUrl}/accept-invitation`,
         }
       );
 
@@ -209,21 +283,166 @@ app.post('/api/invitations', async (req, res) => {
       message: 'Invitation email sent successfully.',
       invitedUserId: invitation.user?.id,
     });
-
   } catch (error) {
     console.error('Invitation error:', error.message);
 
-    // Remove pending record if sending the email failed
     if (invitationRecordId && supabaseAdmin) {
-      await supabaseAdmin
+      const { error: cleanupError } = await supabaseAdmin
         .from('workspace_invitations')
         .delete()
-        .eq('id', invitationRecordId);
+        .eq('id', invitationRecordId)
+        .eq('status', 'pending');
+
+      if (cleanupError) {
+        console.error('Invitation cleanup error:', cleanupError.message);
+      }
     }
 
     return res.status(500).json({
       success: false,
       message: error.message || 'Unable to send invitation.',
+    });
+  }
+});
+
+// Accept invitation and add the verified user to the invited workspace
+app.post('/api/invitations/accept', authenticateUser, async (req, res) => {
+  try {
+    if (!supabaseAdmin) {
+      return res.status(500).json({
+        success: false,
+        message: 'Invitation service is not configured.',
+      });
+    }
+
+    const user = req.user;
+    const { fullName } = req.body;
+
+    if (!user.email) {
+      return res.status(400).json({
+        success: false,
+        message: 'Your account email could not be verified.',
+      });
+    }
+
+    if (
+      typeof fullName !== 'string' ||
+      fullName.trim().length < 2
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please enter your full name.',
+      });
+    }
+
+    const normalizedEmail = user.email.trim().toLowerCase();
+
+    // Read invitation details attached to the authenticated invite account
+    const invitedWorkspaceId =
+      user.user_metadata?.invited_workspace_id;
+
+    const invitedBy = user.user_metadata?.invited_by;
+
+    if (!invitedWorkspaceId || !invitedBy) {
+      return res.status(403).json({
+        success: false,
+        message: 'Your account does not contain valid invitation details.',
+      });
+    }
+
+    // Find the exact pending invitation
+    const { data: invitation, error: invitationError } =
+      await supabaseAdmin
+        .from('workspace_invitations')
+        .select('id, email, workspace_id, invited_by, status')
+        .eq('email', normalizedEmail)
+        .eq('workspace_id', invitedWorkspaceId)
+        .eq('invited_by', invitedBy)
+        .eq('status', 'pending')
+        .maybeSingle();
+
+    if (invitationError) throw invitationError;
+
+    if (!invitation) {
+      return res.status(404).json({
+        success: false,
+        message:
+          'No valid pending invitation was found for this account.',
+      });
+    }
+
+    if (
+      invitation.email.trim().toLowerCase() !== normalizedEmail ||
+      invitation.workspace_id !== invitedWorkspaceId ||
+      invitation.invited_by !== invitedBy
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: 'This invitation does not belong to your account.',
+      });
+    }
+
+    // Update the user's profile information
+    const { error: profileError } =
+      await supabaseAdmin.auth.admin.updateUserById(user.id, {
+        user_metadata: {
+          ...user.user_metadata,
+          full_name: fullName.trim(),
+          name: fullName.trim(),
+        },
+      });
+
+    if (profileError) throw profileError;
+
+    // Add the user to the exact invited workspace
+    const { error: membershipError } = await supabaseAdmin
+      .from('workspace_members')
+      .upsert(
+        {
+          workspace_id: invitation.workspace_id,
+          user_id: user.id,
+          role: 'member',
+        },
+        {
+          onConflict: 'workspace_id,user_id',
+        }
+      );
+
+    if (membershipError) throw membershipError;
+
+    // Mark only this pending invitation as accepted
+    const { data: acceptedInvitation, error: updateError } =
+      await supabaseAdmin
+        .from('workspace_invitations')
+        .update({
+          status: 'accepted',
+        })
+        .eq('id', invitation.id)
+        .eq('status', 'pending')
+        .select('id')
+        .maybeSingle();
+
+    if (updateError) throw updateError;
+
+    if (!acceptedInvitation) {
+      return res.status(409).json({
+        success: false,
+        message:
+          'This invitation has already been accepted or is no longer valid.',
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Invitation accepted. Welcome to your workspace!',
+      workspaceId: invitation.workspace_id,
+    });
+  } catch (error) {
+    console.error('Invitation acceptance error:', error.message);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to accept the invitation. Please try again.',
     });
   }
 });

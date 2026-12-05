@@ -23,6 +23,7 @@ import { useEffect, useState, type FormEvent, type CSSProperties } from 'react'
 import { supabase } from './lib/supabase'
 import './App.css'
 import Dashboard from './pages/Dashboard'
+import AcceptInvitation from './components/AcceptInvitation'
 
 const tasks = [
   {
@@ -243,29 +244,51 @@ function App() {
   const [authError, setAuthError] = useState('')
   const [authMessage, setAuthMessage] = useState('')
   const [userEmail, setUserEmail] = useState<string | null>(null)
+  const [userId, setUserId] = useState<string | null>(null)
+  const [profileStatus, setProfileStatus] = useState<'checking' | 'complete' | 'missing'>('checking')
+  const [profileName, setProfileName] = useState('')
+  const [profileSaving, setProfileSaving] = useState(false)
 
   useEffect(() => {
     let mounted = true
+
     supabase.auth.getSession().then(({ data, error }) => {
       if (!mounted) return
+
       if (error) {
         setAuthError(error.message)
         return
       }
+
       if (data.session) {
         setUserEmail(data.session.user.email ?? null)
+        setUserId(data.session.user.id)
+        setProfileStatus('checking')
         setCurrentPage('dashboard')
       }
     })
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, session) => {
       if (!mounted) return
-      setUserEmail(session?.user.email ?? null)
-      if (session) {
+
+      if (event === 'SIGNED_OUT') {
+        setUserEmail(null)
+        setUserId(null)
+        setProfileStatus('checking')
+        setProfileName('')
+        setCurrentPage('landing')
+        setAuthMode(null)
+        return
+      }
+
+      if ((event === 'INITIAL_SESSION' || event === 'SIGNED_IN') && session) {
+        setUserEmail(session.user.email ?? null)
+        setUserId(session.user.id)
+        setProfileStatus('checking')
         setCurrentPage('dashboard')
         setAuthMode(null)
-      } else {
-        setCurrentPage('landing')
       }
     })
 
@@ -274,6 +297,86 @@ function App() {
       subscription.unsubscribe()
     }
   }, [])
+
+  useEffect(() => {
+    if (!userId) return
+
+    let cancelled = false
+
+    const loadProfile = async () => {
+      setProfileStatus('checking')
+
+      const { data, error } = await supabase
+        .from('profiles')
+        .select('full_name')
+        .eq('id', userId)
+        .maybeSingle()
+
+      if (cancelled) return
+
+      if (error) {
+        setAuthError(`Unable to load your profile: ${error.message}`)
+        setProfileStatus('missing')
+        return
+      }
+
+      const existingName = data?.full_name?.trim() ?? ''
+
+      if (existingName) {
+        setProfileName(existingName)
+        setProfileStatus('complete')
+      } else {
+        setProfileName('')
+        setProfileStatus('missing')
+      }
+    }
+
+    loadProfile()
+
+    return () => {
+      cancelled = true
+    }
+  }, [userId])
+
+  const handleProfileSave = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setAuthError('')
+
+    const cleanName = profileName.trim()
+
+    if (!userId) {
+      setAuthError('Your session could not be found. Please log in again.')
+      return
+    }
+
+    if (cleanName.length < 2) {
+      setAuthError('Please enter your full name (at least 2 characters).')
+      return
+    }
+
+    setProfileSaving(true)
+
+    try {
+      const { error } = await supabase
+        .from('profiles')
+        .update({ full_name: cleanName })
+        .eq('id', userId)
+
+      if (error) throw error
+
+      setProfileName(cleanName)
+      setProfileStatus('complete')
+      setAuthError('')
+    } catch (error) {
+      setAuthError(
+        error instanceof Error
+          ? error.message
+          : 'Unable to save your name. Please try again.'
+      )
+    } finally {
+      setProfileSaving(false)
+    }
+  }
 
   const openAuth = (mode: 'login' | 'signup') => {
     setAuthError('')
@@ -287,6 +390,7 @@ function App() {
     setAuthError('')
     setAuthMessage('')
     setAuthLoading(true)
+
     try {
       if (authMode === 'signup') {
         const { data, error } = await supabase.auth.signUp({
@@ -294,9 +398,13 @@ function App() {
           password,
           options: { data: { full_name: fullName.trim() } },
         })
+
         if (error) throw error
+
         if (data.session) {
           setUserEmail(data.user?.email ?? email)
+          setUserId(data.user?.id ?? null)
+          setProfileStatus('checking')
           setCurrentPage('dashboard')
           setAuthMode(null)
         } else {
@@ -308,8 +416,12 @@ function App() {
           email: email.trim(),
           password,
         })
+
         if (error) throw error
+
         setUserEmail(data.user.email ?? email)
+        setUserId(data.user.id)
+        setProfileStatus('checking')
         setCurrentPage('dashboard')
         setAuthMode(null)
       }
@@ -322,24 +434,104 @@ function App() {
 
   const handleLogout = async () => {
     const { error } = await supabase.auth.signOut()
+
     if (error) {
       setAuthError(error.message)
       return
     }
+
     setUserEmail(null)
+    setUserId(null)
+    setProfileStatus('checking')
+    setProfileName('')
     setCurrentPage('landing')
     setAuthMode(null)
   }
 
+  // Keep invitation acceptance separate from the normal dashboard route.
+  // This check must come before the dashboard condition.
+  if (window.location.pathname === '/accept-invitation') {
+    return <AcceptInvitation />
+  }
+
   if (currentPage === 'dashboard') {
+    if (profileStatus === 'checking') {
+      return (
+        <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', background: '#09090f', color: '#f8f7ff', fontFamily: 'inherit' }}>
+          Checking your Orbit profile...
+        </div>
+      )
+    }
+
+    if (profileStatus === 'missing') {
+      return (
+        <main style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', padding: 20, background: 'radial-gradient(circle at top, #211735, #09090f 60%)', color: '#f8f7ff' }}>
+          <section style={{ width: 'min(100%, 440px)', padding: 32, border: '1px solid rgba(167, 139, 250, 0.28)', borderRadius: 22, background: 'linear-gradient(145deg, #171323, #0c0b14)', boxShadow: '0 25px 90px rgba(0,0,0,.45)' }}>
+            <div className="orbit-logo">
+              <div className="brand-symbol"><span /><span /></div>
+              <span className="brand-name">orbit</span>
+            </div>
+
+            <h1 style={{ margin: '28px 0 8px', fontSize: 27 }}>Welcome to your workspace</h1>
+
+            <p style={{ margin: '0 0 22px', color: '#aaa3bd', fontSize: 14, lineHeight: 1.6 }}>
+              Before you continue, tell your teammates what to call you.
+            </p>
+
+            <form onSubmit={handleProfileSave} style={{ display: 'grid', gap: 14 }}>
+              <label htmlFor="orbit-profile-name" style={{ color: '#d8d5e7', fontSize: 13 }}>
+                Your full name
+              </label>
+
+              <input
+                id="orbit-profile-name"
+                type="text"
+                value={profileName}
+                onChange={(event) => setProfileName(event.target.value)}
+                placeholder="Enter your full name"
+                autoComplete="name"
+                required
+                minLength={2}
+                style={authInputStyle}
+              />
+
+              {authError && <p role="alert" style={{ margin: 0, color: '#fda4af', fontSize: 13 }}>{authError}</p>}
+
+              <button
+                type="submit"
+                disabled={profileSaving}
+                className="primary-button"
+                style={{ width: '100%', justifyContent: 'center', marginTop: 5, opacity: profileSaving ? 0.7 : 1 }}
+              >
+                {profileSaving ? 'Saving...' : 'Continue to Orbit'}
+                <ArrowRight size={16} />
+              </button>
+            </form>
+
+            <button
+              onClick={handleLogout}
+              style={{ marginTop: 18, border: 0, background: 'transparent', color: '#aaa3bd', cursor: 'pointer' }}
+            >
+              Log out
+            </button>
+          </section>
+        </main>
+      )
+    }
+
     return (
       <div>
         <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 14, padding: '10px 24px', background: '#09090f', color: '#d8d5e7', fontSize: 13 }}>
-          <span>{userEmail}</span>
-          <button onClick={handleLogout} style={{ border: '1px solid #51466f', borderRadius: 9, padding: '8px 13px', background: '#171323', color: '#fff', cursor: 'pointer' }}>
+          <span>{profileName || userEmail}</span>
+
+          <button
+            onClick={handleLogout}
+            style={{ border: '1px solid #51466f', borderRadius: 9, padding: '8px 13px', background: '#171323', color: '#fff', cursor: 'pointer' }}
+          >
             Log out
           </button>
         </div>
+
         <Dashboard />
       </div>
     )
@@ -348,355 +540,427 @@ function App() {
   return (
     <>
       {authMode && (
-        <div role="presentation" onClick={() => setAuthMode(null)} style={{ position: 'fixed', inset: 0, zIndex: 1000, display: 'grid', placeItems: 'center', padding: 20, background: 'rgba(3, 3, 10, 0.78)', backdropFilter: 'blur(12px)' }}>
-          <section role="dialog" aria-modal="true" aria-labelledby="orbit-auth-title" onClick={(event) => event.stopPropagation()} style={{ width: 'min(100%, 430px)', padding: 32, border: '1px solid rgba(167, 139, 250, 0.28)', borderRadius: 22, background: 'linear-gradient(145deg, #171323, #0c0b14)', color: '#f8f7ff', boxShadow: '0 25px 90px rgba(0,0,0,.55)' }}>
+        <div
+          role="presentation"
+          onClick={() => setAuthMode(null)}
+          style={{ position: 'fixed', inset: 0, zIndex: 1000, display: 'grid', placeItems: 'center', padding: 20, background: 'rgba(3, 3, 10, 0.78)', backdropFilter: 'blur(12px)' }}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="orbit-auth-title"
+            onClick={(event) => event.stopPropagation()}
+            style={{ width: 'min(100%, 430px)', padding: 32, border: '1px solid rgba(167, 139, 250, 0.28)', borderRadius: 22, background: 'linear-gradient(145deg, #171323, #0c0b14)', color: '#f8f7ff', boxShadow: '0 25px 90px rgba(0,0,0,.55)' }}
+          >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div className="orbit-logo">
                 <div className="brand-symbol"><span /><span /></div>
                 <span className="brand-name">orbit</span>
               </div>
-              <button type="button" onClick={() => setAuthMode(null)} aria-label="Close authentication" style={{ background: 'transparent', border: 0, color: '#aaa3bd', fontSize: 24, cursor: 'pointer' }}>×</button>
+
+              <button
+                type="button"
+                onClick={() => setAuthMode(null)}
+                aria-label="Close authentication"
+                style={{ background: 'transparent', border: 0, color: '#aaa3bd', fontSize: 24, cursor: 'pointer' }}
+              >
+                ×
+              </button>
             </div>
+
             <h2 id="orbit-auth-title" style={{ margin: '28px 0 8px', fontSize: 27 }}>
               {authMode === 'signup' ? 'Create your account' : 'Welcome back'}
             </h2>
+
             <p style={{ margin: '0 0 24px', color: '#aaa3bd', fontSize: 14 }}>
-              {authMode === 'signup' ? 'Start bringing your work together in Orbit.' : 'Log in to continue to your Orbit workspace.'}
+              {authMode === 'signup'
+                ? 'Start bringing your work together in Orbit.'
+                : 'Log in to continue to your Orbit workspace.'}
             </p>
+
             <form onSubmit={handleAuth} style={{ display: 'grid', gap: 14 }}>
               {authMode === 'signup' && (
-                <input type="text" value={fullName} onChange={(event) => setFullName(event.target.value)} placeholder="Full name" autoComplete="name" required style={authInputStyle} />
+                <input
+                  type="text"
+                  value={fullName}
+                  onChange={(event) => setFullName(event.target.value)}
+                  placeholder="Full name"
+                  autoComplete="name"
+                  required
+                  style={authInputStyle}
+                />
               )}
-              <input type="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="Email address" autoComplete="email" required style={authInputStyle} />
-              <input type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Password (at least 6 characters)" autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'} minLength={6} required style={authInputStyle} />
+
+              <input
+                type="email"
+                value={email}
+                onChange={(event) => setEmail(event.target.value)}
+                placeholder="Email address"
+                autoComplete="email"
+                required
+                style={authInputStyle}
+              />
+
+              <input
+                type="password"
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                placeholder="Password (at least 6 characters)"
+                autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'}
+                minLength={6}
+                required
+                style={authInputStyle}
+              />
+
               {authError && <p role="alert" style={{ margin: 0, color: '#fda4af', fontSize: 13 }}>{authError}</p>}
               {authMessage && <p role="status" style={{ margin: 0, color: '#86efac', fontSize: 13 }}>{authMessage}</p>}
-              <button type="submit" disabled={authLoading} className="primary-button" style={{ width: '100%', justifyContent: 'center', marginTop: 5, opacity: authLoading ? 0.7 : 1 }}>
+
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="primary-button"
+                style={{ width: '100%', justifyContent: 'center', marginTop: 5, opacity: authLoading ? 0.7 : 1 }}
+              >
                 {authLoading ? 'Please wait...' : authMode === 'signup' ? 'Create account' : 'Log in'}
                 <ArrowRight size={16} />
               </button>
             </form>
+
             <p style={{ margin: '22px 0 0', textAlign: 'center', color: '#aaa3bd', fontSize: 13 }}>
               {authMode === 'signup' ? 'Already have an account? ' : "Don't have an account? "}
-              <button type="button" onClick={() => openAuth(authMode === 'signup' ? 'login' : 'signup')} style={{ border: 0, padding: 0, background: 'none', color: '#c4b5fd', cursor: 'pointer', fontWeight: 600 }}>
+
+              <button
+                type="button"
+                onClick={() => openAuth(authMode === 'signup' ? 'login' : 'signup')}
+                style={{ border: 0, padding: 0, background: 'none', color: '#c4b5fd', cursor: 'pointer', fontWeight: 600 }}
+              >
                 {authMode === 'signup' ? 'Log in' : 'Sign up'}
               </button>
             </p>
           </section>
         </div>
       )}
+
       <div className="orbit-landing">
-      <div className="landing-background">
-        <div className="background-grid" />
-        <div className="background-glow glow-one" />
-        <div className="background-glow glow-two" />
-        <div className="background-glow glow-three" />
-      </div>
-
-      <header className="landing-header">
-        <a href="#home" className="orbit-logo">
-          <div className="brand-symbol">
-            <span />
-            <span />
-          </div>
-          <span className="brand-name">orbit</span>
-        </a>
-
-        <nav className={`landing-nav ${menuOpen ? 'menu-open' : ''}`}>
-          <a href="#features" onClick={() => setMenuOpen(false)}>Features</a>
-          <a href="#preview" onClick={() => setMenuOpen(false)}>Product</a>
-          <a href="#about" onClick={() => setMenuOpen(false)}>About</a>
-          <a href="#contact" onClick={() => setMenuOpen(false)}>Contact</a>
-        </nav>
-
-        <div className="header-actions">
-          <button className="login-button" onClick={() => openAuth('login')}>Log in</button>
-          <button className="header-cta" onClick={() => openAuth('signup')}>
-            Get started <ArrowRight size={15} />
-          </button>
+        <div className="landing-background">
+          <div className="background-grid" />
+          <div className="background-glow glow-one" />
+          <div className="background-glow glow-two" />
+          <div className="background-glow glow-three" />
         </div>
 
-        <button
-          className="mobile-menu-button"
-          onClick={() => setMenuOpen(!menuOpen)}
-          aria-label="Toggle navigation menu"
-        >
-          <Menu size={22} />
-        </button>
-      </header>
-
-      <main id="home">
-        <section className="hero-section">
-          <motion.div
-            className="hero-content"
-            initial="hidden"
-            animate="visible"
-            variants={{
-              hidden: {},
-              visible: {
-                transition: {
-                  staggerChildren: 0.13,
-                },
-              },
-            }}
-          >
-            <motion.div
-              className="announcement-pill"
-              variants={{
-                hidden: { opacity: 0, y: 15 },
-                visible: { opacity: 1, y: 0 },
-              }}
-            >
-              <Sparkles size={13} />
-              <span>Introducing a better way to work</span>
-              <ArrowRight size={13} />
-            </motion.div>
-
-            <motion.h1
-              className="hero-title font-display"
-              variants={{
-                hidden: { opacity: 0, y: 35 },
-                visible: { opacity: 1, y: 0 },
-              }}
-            >
-              Work together.
-              <br />
-              <span className="text-gradient">Move beyond.</span>
-            </motion.h1>
-
-            <motion.p
-              className="hero-description"
-              variants={{
-                hidden: { opacity: 0, y: 25 },
-                visible: { opacity: 1, y: 0 },
-              }}
-            >
-              Projects, people, and ideas in one beautifully connected space.
-              Give your team the clarity to focus and the momentum to do great things.
-            </motion.p>
-
-            <motion.div
-              className="hero-actions"
-              variants={{
-                hidden: { opacity: 0, y: 20 },
-                visible: { opacity: 1, y: 0 },
-              }}
-            >
-             <button
-  className="primary-button"
-  onClick={() => openAuth('login')}
->
-  Explore Orbit
-  <ArrowRight size={16} />
-</button>
-
-              <button className="secondary-button">
-                <span className="play-icon">▶</span>
-                See how it works
-              </button>
-            </motion.div>
-
-            <motion.div
-              className="hero-trust"
-              variants={{
-                hidden: { opacity: 0 },
-                visible: { opacity: 1 },
-              }}
-            >
-              <div className="trust-avatars">
-                <span>JD</span>
-                <span>AK</span>
-                <span>SM</span>
-                <span>RL</span>
-              </div>
-              <div className="trust-text">
-                <div className="trust-stars">★★★★★</div>
-                <span>Built for teams that think bigger</span>
-              </div>
-            </motion.div>
-          </motion.div>
-
-          <div className="hero-visual">
-            <div className="orbit-rings">
-              <div className="orbit-ring ring-one" />
-              <div className="orbit-ring ring-two" />
-              <div className="orbit-ring ring-three" />
-              <div className="orbit-center">
-                <div className="orbit-center-inner">
-                  <div className="brand-symbol large">
-                    <span />
-                    <span />
-                  </div>
-                </div>
-              </div>
-
-              <div className="orbit-node node-one">
-                <Layers3 size={18} />
-              </div>
-              <div className="orbit-node node-two">
-                <Users size={18} />
-              </div>
-              <div className="orbit-node node-three">
-                <Zap size={18} />
-              </div>
-              <div className="orbit-node node-four">
-                <Activity size={18} />
-              </div>
+        <header className="landing-header">
+          <a href="#home" className="orbit-logo">
+            <div className="brand-symbol">
+              <span />
+              <span />
             </div>
+            <span className="brand-name">orbit</span>
+          </a>
 
-            <motion.div
-              className="floating-card floating-card-one"
-              animate={{ y: [0, -8, 0] }}
-              transition={{ duration: 5, repeat: Infinity, ease: 'easeInOut' }}
-            >
-              <div className="floating-card-icon green-stat"><Check size={14} /></div>
-              <div>
-                <strong>Task completed</strong>
-                <span>Website redesign</span>
-              </div>
-            </motion.div>
+          <nav className={`landing-nav ${menuOpen ? 'menu-open' : ''}`}>
+            <a href="#features" onClick={() => setMenuOpen(false)}>Features</a>
+            <a href="#preview" onClick={() => setMenuOpen(false)}>Product</a>
+            <a href="#about" onClick={() => setMenuOpen(false)}>About</a>
+            <a href="#contact" onClick={() => setMenuOpen(false)}>Contact</a>
+          </nav>
 
-            <motion.div
-              className="floating-card floating-card-two"
-              animate={{ y: [0, 8, 0] }}
-              transition={{ duration: 6, repeat: Infinity, ease: 'easeInOut' }}
-            >
-              <div className="floating-card-icon purple-stat"><Sparkles size={14} /></div>
-              <div>
-                <strong>Team momentum</strong>
-                <span>Everything is moving</span>
-              </div>
-            </motion.div>
+          <div className="header-actions">
+            <button className="login-button" onClick={() => openAuth('login')}>Log in</button>
+            <button className="header-cta" onClick={() => openAuth('signup')}>
+              Get started <ArrowRight size={15} />
+            </button>
           </div>
-        </section>
 
-        <motion.div
-          className="hero-bottom-label"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          transition={{ delay: 1.4 }}
-        >
-          <span className="scroll-indicator" />
-          SCROLL TO EXPLORE
-          <ChevronDown size={14} />
-        </motion.div>
-
-        <section className="preview-section" id="preview">
-          <motion.div
-            className="section-heading"
-            initial={{ opacity: 0, y: 35 }}
-            whileInView={{ opacity: 1, y: 0 }}
-            viewport={{ once: true }}
-            transition={{ duration: 0.7 }}
+          <button
+            className="mobile-menu-button"
+            onClick={() => setMenuOpen(!menuOpen)}
+            aria-label="Toggle navigation menu"
           >
-            <span className="section-eyebrow">YOUR WORKSPACE, REIMAGINED</span>
-            <h2 className="font-display">
-              A clearer view of <span className="text-gradient">everything.</span>
-            </h2>
-            <p>One workspace. Every project. Zero chaos.</p>
-          </motion.div>
+            <Menu size={22} />
+          </button>
+        </header>
 
-          <div className="preview-frame">
-            <DashboardPreview />
-          </div>
-        </section>
-
-        <section className="features-section" id="features">
-          <motion.div
-            className="section-heading"
-            initial={{ opacity: 0, y: 35 }}
-            whileInView={{ opacity: 1, y: 0 }}
-            viewport={{ once: true }}
-            transition={{ duration: 0.7 }}
-          >
-            <span className="section-eyebrow">MADE FOR MOMENTUM</span>
-            <h2 className="font-display">
-              Less managing.
-              <br />
-              <span className="text-gradient">More making.</span>
-            </h2>
-          </motion.div>
-
-          <div className="feature-grid">
-            {[
-              {
-                icon: Layers3,
-                title: 'Everything in sync',
-                text: 'Projects, tasks, documents and goals come together in one connected workspace.',
-              },
-              {
-                icon: Zap,
-                title: 'Momentum by design',
-                text: 'Keep your team moving with clear priorities, meaningful updates and effortless workflows.',
-              },
-              {
-                icon: Users,
-                title: 'Better together',
-                text: 'Work alongside your team with live collaboration, shared context and transparent progress.',
-              },
-            ].map((feature, index) => (
+        <main id="home">
+          <section className="hero-section">
+            <motion.div
+              className="hero-content"
+              initial="hidden"
+              animate="visible"
+              variants={{
+                hidden: {},
+                visible: {
+                  transition: {
+                    staggerChildren: 0.13,
+                  },
+                },
+              }}
+            >
               <motion.div
-                className="feature-card"
-                key={feature.title}
-                initial={{ opacity: 0, y: 40 }}
-                whileInView={{ opacity: 1, y: 0 }}
-                viewport={{ once: true }}
-                transition={{ duration: 0.6, delay: index * 0.15 }}
-                whileHover={{ y: -7, transition: { duration: 0.25 } }}
+                className="announcement-pill"
+                variants={{
+                  hidden: { opacity: 0, y: 15 },
+                  visible: { opacity: 1, y: 0 },
+                }}
               >
-                <div className="feature-icon">
-                  <feature.icon size={21} />
+                <Sparkles size={13} />
+                <span>Introducing a better way to work</span>
+                <ArrowRight size={13} />
+              </motion.div>
+
+              <motion.h1
+                className="hero-title font-display"
+                variants={{
+                  hidden: { opacity: 0, y: 35 },
+                  visible: { opacity: 1, y: 0 },
+                }}
+              >
+                Work together.
+                <br />
+                <span className="text-gradient">Move beyond.</span>
+              </motion.h1>
+
+              <motion.p
+                className="hero-description"
+                variants={{
+                  hidden: { opacity: 0, y: 25 },
+                  visible: { opacity: 1, y: 0 },
+                }}
+              >
+                Projects, people, and ideas in one beautifully connected space.
+                Give your team the clarity to focus and the momentum to do great things.
+              </motion.p>
+
+              <motion.div
+                className="hero-actions"
+                variants={{
+                  hidden: { opacity: 0, y: 20 },
+                  visible: { opacity: 1, y: 0 },
+                }}
+              >
+                <button className="primary-button" onClick={() => openAuth('login')}>
+                  Explore Orbit
+                  <ArrowRight size={16} />
+                </button>
+
+                <button className="secondary-button">
+                  <span className="play-icon">▶</span>
+                  See how it works
+                </button>
+              </motion.div>
+
+              <motion.div
+                className="hero-trust"
+                variants={{
+                  hidden: { opacity: 0 },
+                  visible: { opacity: 1 },
+                }}
+              >
+                <div className="trust-avatars">
+                  <span>JD</span>
+                  <span>AK</span>
+                  <span>SM</span>
+                  <span>RL</span>
                 </div>
-                <h3>{feature.title}</h3>
-                <p>{feature.text}</p>
-                <div className="feature-link">
-                  Explore feature <ArrowUpRight size={15} />
+
+                <div className="trust-text">
+                  <div className="trust-stars">★★★★★</div>
+                  <span>Built for teams that think bigger</span>
                 </div>
               </motion.div>
-            ))}
-          </div>
-        </section>
+            </motion.div>
 
-        <section className="closing-section" id="about">
-          <div className="closing-glow" />
-          <motion.div
-            className="closing-content"
-            initial={{ opacity: 0, y: 35 }}
-            whileInView={{ opacity: 1, y: 0 }}
-            viewport={{ once: true }}
-            transition={{ duration: 0.8 }}
-          >
-            <div className="closing-icon">
-              <Sparkles size={22} />
+            <div className="hero-visual">
+              <div className="orbit-rings">
+                <div className="orbit-ring ring-one" />
+                <div className="orbit-ring ring-two" />
+                <div className="orbit-ring ring-three" />
+
+                <div className="orbit-center">
+                  <div className="orbit-center-inner">
+                    <div className="brand-symbol large">
+                      <span />
+                      <span />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="orbit-node node-one">
+                  <Layers3 size={18} />
+                </div>
+
+                <div className="orbit-node node-two">
+                  <Users size={18} />
+                </div>
+
+                <div className="orbit-node node-three">
+                  <Zap size={18} />
+                </div>
+
+                <div className="orbit-node node-four">
+                  <Activity size={18} />
+                </div>
+              </div>
+
+              <motion.div
+                className="floating-card floating-card-one"
+                animate={{ y: [0, -8, 0] }}
+                transition={{ duration: 5, repeat: Infinity, ease: 'easeInOut' }}
+              >
+                <div className="floating-card-icon green-stat"><Check size={14} /></div>
+                <div>
+                  <strong>Task completed</strong>
+                  <span>Website redesign</span>
+                </div>
+              </motion.div>
+
+              <motion.div
+                className="floating-card floating-card-two"
+                animate={{ y: [0, 8, 0] }}
+                transition={{ duration: 6, repeat: Infinity, ease: 'easeInOut' }}
+              >
+                <div className="floating-card-icon purple-stat"><Sparkles size={14} /></div>
+                <div>
+                  <strong>Team momentum</strong>
+                  <span>Everything is moving</span>
+                </div>
+              </motion.div>
             </div>
-            <h2 className="font-display">
-              Your next chapter
-              <br />
-              <span className="text-gradient">starts here.</span>
-            </h2>
-            <p>Bring your team together. Turn ideas into action. Build something extraordinary.</p>
-            <button className="primary-button closing-button" onClick={() => openAuth('signup')}>
-              Get started with Orbit <ArrowRight size={16} />
-            </button>
-          </motion.div>
-        </section>
-      </main>
+          </section>
 
-      <footer className="landing-footer" id="contact">
-        <a href="#home" className="orbit-logo">
-          <div className="brand-symbol">
-            <span />
-            <span />
+          <motion.div
+            className="hero-bottom-label"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            transition={{ delay: 1.4 }}
+          >
+            <span className="scroll-indicator" />
+            SCROLL TO EXPLORE
+            <ChevronDown size={14} />
+          </motion.div>
+
+          <section className="preview-section" id="preview">
+            <motion.div
+              className="section-heading"
+              initial={{ opacity: 0, y: 35 }}
+              whileInView={{ opacity: 1, y: 0 }}
+              viewport={{ once: true }}
+              transition={{ duration: 0.7 }}
+            >
+              <span className="section-eyebrow">YOUR WORKSPACE, REIMAGINED</span>
+              <h2 className="font-display">
+                A clearer view of <span className="text-gradient">everything.</span>
+              </h2>
+              <p>One workspace. Every project. Zero chaos.</p>
+            </motion.div>
+
+            <div className="preview-frame">
+              <DashboardPreview />
+            </div>
+          </section>
+
+          <section className="features-section" id="features">
+            <motion.div
+              className="section-heading"
+              initial={{ opacity: 0, y: 35 }}
+              whileInView={{ opacity: 1, y: 0 }}
+              viewport={{ once: true }}
+              transition={{ duration: 0.7 }}
+            >
+              <span className="section-eyebrow">MADE FOR MOMENTUM</span>
+              <h2 className="font-display">
+                Less managing.
+                <br />
+                <span className="text-gradient">More making.</span>
+              </h2>
+            </motion.div>
+
+            <div className="feature-grid">
+              {[
+                {
+                  icon: Layers3,
+                  title: 'Everything in sync',
+                  text: 'Projects, tasks, documents and goals come together in one connected workspace.',
+                },
+                {
+                  icon: Zap,
+                  title: 'Momentum by design',
+                  text: 'Keep your team moving with clear priorities, meaningful updates and effortless workflows.',
+                },
+                {
+                  icon: Users,
+                  title: 'Better together',
+                  text: 'Work alongside your team with live collaboration, shared context and transparent progress.',
+                },
+              ].map((feature, index) => (
+                <motion.div
+                  className="feature-card"
+                  key={feature.title}
+                  initial={{ opacity: 0, y: 40 }}
+                  whileInView={{ opacity: 1, y: 0 }}
+                  viewport={{ once: true }}
+                  transition={{ duration: 0.6, delay: index * 0.15 }}
+                  whileHover={{ y: -7, transition: { duration: 0.25 } }}
+                >
+                  <div className="feature-icon">
+                    <feature.icon size={21} />
+                  </div>
+                  <h3>{feature.title}</h3>
+                  <p>{feature.text}</p>
+                  <div className="feature-link">
+                    Explore feature <ArrowUpRight size={15} />
+                  </div>
+                </motion.div>
+              ))}
+            </div>
+          </section>
+
+          <section className="closing-section" id="about">
+            <div className="closing-glow" />
+
+            <motion.div
+              className="closing-content"
+              initial={{ opacity: 0, y: 35 }}
+              whileInView={{ opacity: 1, y: 0 }}
+              viewport={{ once: true }}
+              transition={{ duration: 0.8 }}
+            >
+              <div className="closing-icon">
+                <Sparkles size={22} />
+              </div>
+
+              <h2 className="font-display">
+                Your next chapter
+                <br />
+                <span className="text-gradient">starts here.</span>
+              </h2>
+
+              <p>Bring your team together. Turn ideas into action. Build something extraordinary.</p>
+
+              <button className="primary-button closing-button" onClick={() => openAuth('signup')}>
+                Get started with Orbit <ArrowRight size={16} />
+              </button>
+            </motion.div>
+          </section>
+        </main>
+
+        <footer className="landing-footer" id="contact">
+          <a href="#home" className="orbit-logo">
+            <div className="brand-symbol">
+              <span />
+              <span />
+            </div>
+            <span className="brand-name">orbit</span>
+          </a>
+
+          <span>© 2026 Orbit. Built for teams in motion.</span>
+
+          <div className="footer-links">
+            <a href="#features">Features</a>
+            <a href="#preview">Product</a>
+            <a href="#about">About</a>
           </div>
-          <span className="brand-name">orbit</span>
-        </a>
-        <span>© 2026 Orbit. Built for teams in motion.</span>
-        <div className="footer-links">
-          <a href="#features">Features</a>
-          <a href="#preview">Product</a>
-          <a href="#about">About</a>
-        </div>
-      </footer>
+        </footer>
       </div>
     </>
   )
