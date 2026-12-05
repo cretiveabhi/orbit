@@ -69,9 +69,7 @@ function DashboardPreview() {
           <span />
           <span />
         </div>
-
         <div className="window-title">orbit.workspace</div>
-
         <div className="window-actions">
           <Search size={14} />
           <Bell size={14} />
@@ -89,39 +87,32 @@ function DashboardPreview() {
           </div>
 
           <div className="preview-nav-label">WORKSPACE</div>
-
           <div className="preview-nav active">
             <Layers3 size={15} />
             <span>Overview</span>
           </div>
-
           <div className="preview-nav">
             <Target size={15} />
             <span>Projects</span>
           </div>
-
           <div className="preview-nav">
             <CalendarDays size={15} />
             <span>My tasks</span>
           </div>
-
           <div className="preview-nav">
             <Users size={15} />
             <span>Team</span>
           </div>
 
           <div className="preview-nav-label second">YOUR PROJECTS</div>
-
           <div className="preview-project">
             <span className="project-dot purple-dot" />
             Website redesign
           </div>
-
           <div className="preview-project">
             <span className="project-dot blue-dot" />
             Mobile app
           </div>
-
           <div className="preview-project">
             <span className="project-dot green-dot" />
             Marketing
@@ -135,7 +126,6 @@ function DashboardPreview() {
               <h3>Good morning, Alex <span>✦</span></h3>
               <p>Here's what's happening across your workspace.</p>
             </div>
-
             <button className="preview-create">
               <Plus size={14} /> New task
             </button>
@@ -147,13 +137,11 @@ function DashboardPreview() {
               <div className="stat-number">128 <span className="stat-trend">↗ 12%</span></div>
               <div className="stat-icon purple-stat"><Layers3 size={14} /></div>
             </div>
-
             <div className="preview-stat">
               <span className="stat-label">Completed</span>
               <div className="stat-number">84 <span className="stat-trend">↗ 8%</span></div>
               <div className="stat-icon green-stat"><Check size={14} /></div>
             </div>
-
             <div className="preview-stat">
               <span className="stat-label">Team members</span>
               <div className="stat-number">12</div>
@@ -204,7 +192,6 @@ function DashboardPreview() {
                     <span>{project.name}</span>
                     <span>{project.progress}%</span>
                   </div>
-
                   <div className="progress-track">
                     <motion.div
                       className="progress-fill"
@@ -249,8 +236,38 @@ function App() {
   const [profileName, setProfileName] = useState('')
   const [profileSaving, setProfileSaving] = useState(false)
 
+  // Initialize authentication once and avoid restarting profile checks
+  // when Supabase emits another SIGNED_IN event for the same user.
   useEffect(() => {
     let mounted = true
+    let activeUserId: string | null = null
+
+    const applySession = (session: Awaited<ReturnType<typeof supabase.auth.getSession>>['data']['session']) => {
+      if (!mounted) return
+
+      if (session) {
+        const nextUserId = session.user.id
+
+        setUserEmail(session.user.email ?? null)
+        setAuthMode(null)
+        setCurrentPage('dashboard')
+
+        if (activeUserId !== nextUserId) {
+          activeUserId = nextUserId
+          setUserId(nextUserId)
+          setProfileName('')
+          setAuthError('')
+          setProfileStatus('checking')
+        }
+      } else {
+        activeUserId = null
+        setUserEmail(null)
+        setUserId(null)
+        setProfileName('')
+        setProfileStatus('checking')
+        setCurrentPage('landing')
+      }
+    }
 
     supabase.auth.getSession().then(({ data, error }) => {
       if (!mounted) return
@@ -260,12 +277,7 @@ function App() {
         return
       }
 
-      if (data.session) {
-        setUserEmail(data.session.user.email ?? null)
-        setUserId(data.session.user.id)
-        setProfileStatus('checking')
-        setCurrentPage('dashboard')
-      }
+      applySession(data.session)
     })
 
     const {
@@ -274,6 +286,7 @@ function App() {
       if (!mounted) return
 
       if (event === 'SIGNED_OUT') {
+        activeUserId = null
         setUserEmail(null)
         setUserId(null)
         setProfileStatus('checking')
@@ -283,12 +296,8 @@ function App() {
         return
       }
 
-      if ((event === 'INITIAL_SESSION' || event === 'SIGNED_IN') && session) {
-        setUserEmail(session.user.email ?? null)
-        setUserId(session.user.id)
-        setProfileStatus('checking')
-        setCurrentPage('dashboard')
-        setAuthMode(null)
+      if (session) {
+        applySession(session)
       }
     })
 
@@ -298,14 +307,13 @@ function App() {
     }
   }, [])
 
+  // Fetch the profile only when the authenticated user actually changes.
   useEffect(() => {
     if (!userId) return
 
     let cancelled = false
 
     const loadProfile = async () => {
-      setProfileStatus('checking')
-
       const { data, error } = await supabase
         .from('profiles')
         .select('full_name')
@@ -338,6 +346,7 @@ function App() {
     }
   }, [userId])
 
+  // Save the name through the authenticated backend route.
   const handleProfileSave = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     setAuthError('')
@@ -357,14 +366,39 @@ function App() {
     setProfileSaving(true)
 
     try {
-      const { error } = await supabase
-        .from('profiles')
-        .update({ full_name: cleanName })
-        .eq('id', userId)
+      const { data: sessionData, error: sessionError } =
+        await supabase.auth.getSession()
 
-      if (error) throw error
+      if (sessionError) throw sessionError
 
-      setProfileName(cleanName)
+      const token = sessionData.session?.access_token
+
+      if (!token) {
+        throw new Error('Your login session has expired. Please log in again.')
+      }
+
+      const apiUrl = import.meta.env.VITE_API_URL?.replace(/\/+$/, '')
+
+      if (!apiUrl) {
+        throw new Error('Backend API URL is not configured.')
+      }
+
+      const response = await fetch(`${apiUrl}/api/profile`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ fullName: cleanName }),
+      })
+
+      const result = await response.json()
+
+      if (!response.ok || !result.success) {
+        throw new Error(result.message || 'Unable to save your name.')
+      }
+
+      setProfileName(result.fullName || cleanName)
       setProfileStatus('complete')
       setAuthError('')
     } catch (error) {
@@ -426,7 +460,11 @@ function App() {
         setAuthMode(null)
       }
     } catch (error) {
-      setAuthError(error instanceof Error ? error.message : 'Something went wrong. Please try again.')
+      setAuthError(
+        error instanceof Error
+          ? error.message
+          : 'Something went wrong. Please try again.'
+      )
     } finally {
       setAuthLoading(false)
     }
@@ -448,8 +486,6 @@ function App() {
     setAuthMode(null)
   }
 
-  // Keep invitation acceptance separate from the normal dashboard route.
-  // This check must come before the dashboard condition.
   if (window.location.pathname === '/accept-invitation') {
     return <AcceptInvitation />
   }
@@ -495,7 +531,11 @@ function App() {
                 style={authInputStyle}
               />
 
-              {authError && <p role="alert" style={{ margin: 0, color: '#fda4af', fontSize: 13 }}>{authError}</p>}
+              {authError && (
+                <p role="alert" style={{ margin: 0, color: '#fda4af', fontSize: 13 }}>
+                  {authError}
+                </p>
+              )}
 
               <button
                 type="submit"
@@ -523,7 +563,6 @@ function App() {
       <div>
         <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 14, padding: '10px 24px', background: '#09090f', color: '#d8d5e7', fontSize: 13 }}>
           <span>{profileName || userEmail}</span>
-
           <button
             onClick={handleLogout}
             style={{ border: '1px solid #51466f', borderRadius: 9, padding: '8px 13px', background: '#171323', color: '#fff', cursor: 'pointer' }}
@@ -531,7 +570,6 @@ function App() {
             Log out
           </button>
         </div>
-
         <Dashboard />
       </div>
     )
@@ -612,8 +650,17 @@ function App() {
                 style={authInputStyle}
               />
 
-              {authError && <p role="alert" style={{ margin: 0, color: '#fda4af', fontSize: 13 }}>{authError}</p>}
-              {authMessage && <p role="status" style={{ margin: 0, color: '#86efac', fontSize: 13 }}>{authMessage}</p>}
+              {authError && (
+                <p role="alert" style={{ margin: 0, color: '#fda4af', fontSize: 13 }}>
+                  {authError}
+                </p>
+              )}
+
+              {authMessage && (
+                <p role="status" style={{ margin: 0, color: '#86efac', fontSize: 13 }}>
+                  {authMessage}
+                </p>
+              )}
 
               <button
                 type="submit"
@@ -628,7 +675,6 @@ function App() {
 
             <p style={{ margin: '22px 0 0', textAlign: 'center', color: '#aaa3bd', fontSize: 13 }}>
               {authMode === 'signup' ? 'Already have an account? ' : "Don't have an account? "}
-
               <button
                 type="button"
                 onClick={() => openAuth(authMode === 'signup' ? 'login' : 'signup')}
@@ -651,10 +697,7 @@ function App() {
 
         <header className="landing-header">
           <a href="#home" className="orbit-logo">
-            <div className="brand-symbol">
-              <span />
-              <span />
-            </div>
+            <div className="brand-symbol"><span /><span /></div>
             <span className="brand-name">orbit</span>
           </a>
 
@@ -689,11 +732,7 @@ function App() {
               animate="visible"
               variants={{
                 hidden: {},
-                visible: {
-                  transition: {
-                    staggerChildren: 0.13,
-                  },
-                },
+                visible: { transition: { staggerChildren: 0.13 } },
               }}
             >
               <motion.div
@@ -739,10 +778,8 @@ function App() {
                 }}
               >
                 <button className="primary-button" onClick={() => openAuth('login')}>
-                  Explore Orbit
-                  <ArrowRight size={16} />
+                  Explore Orbit <ArrowRight size={16} />
                 </button>
-
                 <button className="secondary-button">
                   <span className="play-icon">▶</span>
                   See how it works
@@ -762,7 +799,6 @@ function App() {
                   <span>SM</span>
                   <span>RL</span>
                 </div>
-
                 <div className="trust-text">
                   <div className="trust-stars">★★★★★</div>
                   <span>Built for teams that think bigger</span>
@@ -775,31 +811,15 @@ function App() {
                 <div className="orbit-ring ring-one" />
                 <div className="orbit-ring ring-two" />
                 <div className="orbit-ring ring-three" />
-
                 <div className="orbit-center">
                   <div className="orbit-center-inner">
-                    <div className="brand-symbol large">
-                      <span />
-                      <span />
-                    </div>
+                    <div className="brand-symbol large"><span /><span /></div>
                   </div>
                 </div>
-
-                <div className="orbit-node node-one">
-                  <Layers3 size={18} />
-                </div>
-
-                <div className="orbit-node node-two">
-                  <Users size={18} />
-                </div>
-
-                <div className="orbit-node node-three">
-                  <Zap size={18} />
-                </div>
-
-                <div className="orbit-node node-four">
-                  <Activity size={18} />
-                </div>
+                <div className="orbit-node node-one"><Layers3 size={18} /></div>
+                <div className="orbit-node node-two"><Users size={18} /></div>
+                <div className="orbit-node node-three"><Zap size={18} /></div>
+                <div className="orbit-node node-four"><Activity size={18} /></div>
               </div>
 
               <motion.div
@@ -853,7 +873,6 @@ function App() {
               </h2>
               <p>One workspace. Every project. Zero chaos.</p>
             </motion.div>
-
             <div className="preview-frame">
               <DashboardPreview />
             </div>
@@ -902,9 +921,7 @@ function App() {
                   transition={{ duration: 0.6, delay: index * 0.15 }}
                   whileHover={{ y: -7, transition: { duration: 0.25 } }}
                 >
-                  <div className="feature-icon">
-                    <feature.icon size={21} />
-                  </div>
+                  <div className="feature-icon"><feature.icon size={21} /></div>
                   <h3>{feature.title}</h3>
                   <p>{feature.text}</p>
                   <div className="feature-link">
@@ -917,7 +934,6 @@ function App() {
 
           <section className="closing-section" id="about">
             <div className="closing-glow" />
-
             <motion.div
               className="closing-content"
               initial={{ opacity: 0, y: 35 }}
@@ -925,18 +941,13 @@ function App() {
               viewport={{ once: true }}
               transition={{ duration: 0.8 }}
             >
-              <div className="closing-icon">
-                <Sparkles size={22} />
-              </div>
-
+              <div className="closing-icon"><Sparkles size={22} /></div>
               <h2 className="font-display">
                 Your next chapter
                 <br />
                 <span className="text-gradient">starts here.</span>
               </h2>
-
               <p>Bring your team together. Turn ideas into action. Build something extraordinary.</p>
-
               <button className="primary-button closing-button" onClick={() => openAuth('signup')}>
                 Get started with Orbit <ArrowRight size={16} />
               </button>
@@ -946,15 +957,10 @@ function App() {
 
         <footer className="landing-footer" id="contact">
           <a href="#home" className="orbit-logo">
-            <div className="brand-symbol">
-              <span />
-              <span />
-            </div>
+            <div className="brand-symbol"><span /><span /></div>
             <span className="brand-name">orbit</span>
           </a>
-
           <span>© 2026 Orbit. Built for teams in motion.</span>
-
           <div className="footer-links">
             <a href="#features">Features</a>
             <a href="#preview">Product</a>

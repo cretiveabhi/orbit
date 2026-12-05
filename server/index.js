@@ -28,7 +28,6 @@ const supabaseAdmin = process.env.SUPABASE_SERVICE_ROLE_KEY
 app.use(cors());
 app.use(express.json());
 
-// Verify that the request has a valid logged-in user
 async function authenticateUser(req, res, next) {
   try {
     const authHeader = req.headers.authorization;
@@ -41,7 +40,6 @@ async function authenticateUser(req, res, next) {
     }
 
     const token = authHeader.split(' ')[1];
-
     const { data, error } = await supabase.auth.getUser(token);
 
     if (error || !data.user) {
@@ -63,7 +61,6 @@ async function authenticateUser(req, res, next) {
   }
 }
 
-// Welcome route
 app.get('/', (req, res) => {
   res.json({
     message: 'Welcome to Orbit API 🚀',
@@ -71,7 +68,6 @@ app.get('/', (req, res) => {
   });
 });
 
-// Health check
 app.get('/api/health', (req, res) => {
   res.json({
     success: true,
@@ -84,7 +80,6 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-// Database test
 app.get('/api/db-test', async (req, res) => {
   try {
     const { data, error } = await supabase
@@ -105,6 +100,67 @@ app.get('/api/db-test', async (req, res) => {
     return res.status(500).json({
       success: false,
       message: 'Database connection test failed.',
+    });
+  }
+});
+
+// Save or update the authenticated user's profile name
+app.post('/api/profile', authenticateUser, async (req, res) => {
+  try {
+    if (!supabaseAdmin) {
+      return res.status(500).json({
+        success: false,
+        message: 'Profile service is not configured.',
+      });
+    }
+
+    const fullName = req.body?.fullName?.trim();
+
+    if (typeof fullName !== 'string' || fullName.length < 2) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please enter your full name.',
+      });
+    }
+
+    const user = req.user;
+
+    const { error: profileError } = await supabaseAdmin
+      .from('profiles')
+      .upsert(
+        {
+          id: user.id,
+          full_name: fullName,
+        },
+        {
+          onConflict: 'id',
+        }
+      );
+
+    if (profileError) throw profileError;
+
+    const { error: metadataError } =
+      await supabaseAdmin.auth.admin.updateUserById(user.id, {
+        user_metadata: {
+          ...user.user_metadata,
+          full_name: fullName,
+          name: fullName,
+        },
+      });
+
+    if (metadataError) throw metadataError;
+
+    return res.status(200).json({
+      success: true,
+      message: 'Your profile name has been saved.',
+      fullName,
+    });
+  } catch (error) {
+    console.error('Profile save error:', error.message);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to save your name. Please try again.',
     });
   }
 });
@@ -138,7 +194,6 @@ app.post('/api/invitations', authenticateUser, async (req, res) => {
 
     const normalizedEmail = email.trim().toLowerCase();
     const normalizedWorkspaceId = workspaceId.trim();
-
     const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
     if (!emailPattern.test(normalizedEmail)) {
@@ -155,7 +210,6 @@ app.post('/api/invitations', authenticateUser, async (req, res) => {
       });
     }
 
-    // Verify workspace ownership
     const { data: membership, error: membershipError } =
       await supabaseAdmin
         .from('workspace_members')
@@ -173,7 +227,6 @@ app.post('/api/invitations', authenticateUser, async (req, res) => {
       });
     }
 
-    // Check whether the invited email already has an Orbit account
     let alreadyRegistered = null;
     let page = 1;
 
@@ -193,9 +246,7 @@ app.post('/api/invitations', authenticateUser, async (req, res) => {
           account.email?.trim().toLowerCase() === normalizedEmail
       );
 
-      if (alreadyRegistered || users.length < 1000) {
-        break;
-      }
+      if (alreadyRegistered || users.length < 1000) break;
 
       page++;
     }
@@ -209,9 +260,7 @@ app.post('/api/invitations', authenticateUser, async (req, res) => {
           .eq('user_id', alreadyRegistered.id)
           .maybeSingle();
 
-      if (existingMembershipError) {
-        throw existingMembershipError;
-      }
+      if (existingMembershipError) throw existingMembershipError;
 
       if (existingMembership) {
         return res.status(409).json({
@@ -227,7 +276,6 @@ app.post('/api/invitations', authenticateUser, async (req, res) => {
       });
     }
 
-    // Save the invitation in Supabase
     const { data: invitationRecord, error: recordError } =
       await supabaseAdmin
         .from('workspace_invitations')
@@ -253,7 +301,6 @@ app.post('/api/invitations', authenticateUser, async (req, res) => {
 
     invitationRecordId = invitationRecord.id;
 
-    // Send invitation email to the dedicated acceptance page
     const appUrl = process.env.APP_URL?.replace(/\/+$/, '');
 
     if (!appUrl) {
@@ -274,9 +321,7 @@ app.post('/api/invitations', authenticateUser, async (req, res) => {
         }
       );
 
-    if (invitationError) {
-      throw invitationError;
-    }
+    if (invitationError) throw invitationError;
 
     return res.status(200).json({
       success: true,
@@ -325,10 +370,7 @@ app.post('/api/invitations/accept', authenticateUser, async (req, res) => {
       });
     }
 
-    if (
-      typeof fullName !== 'string' ||
-      fullName.trim().length < 2
-    ) {
+    if (typeof fullName !== 'string' || fullName.trim().length < 2) {
       return res.status(400).json({
         success: false,
         message: 'Please enter your full name.',
@@ -336,11 +378,7 @@ app.post('/api/invitations/accept', authenticateUser, async (req, res) => {
     }
 
     const normalizedEmail = user.email.trim().toLowerCase();
-
-    // Read invitation details attached to the authenticated invite account
-    const invitedWorkspaceId =
-      user.user_metadata?.invited_workspace_id;
-
+    const invitedWorkspaceId = user.user_metadata?.invited_workspace_id;
     const invitedBy = user.user_metadata?.invited_by;
 
     if (!invitedWorkspaceId || !invitedBy) {
@@ -350,7 +388,6 @@ app.post('/api/invitations/accept', authenticateUser, async (req, res) => {
       });
     }
 
-    // Find the exact pending invitation
     const { data: invitation, error: invitationError } =
       await supabaseAdmin
         .from('workspace_invitations')
@@ -366,8 +403,7 @@ app.post('/api/invitations/accept', authenticateUser, async (req, res) => {
     if (!invitation) {
       return res.status(404).json({
         success: false,
-        message:
-          'No valid pending invitation was found for this account.',
+        message: 'No valid pending invitation was found for this account.',
       });
     }
 
@@ -382,19 +418,33 @@ app.post('/api/invitations/accept', authenticateUser, async (req, res) => {
       });
     }
 
-    // Update the user's profile information
-    const { error: profileError } =
-      await supabaseAdmin.auth.admin.updateUserById(user.id, {
-        user_metadata: {
-          ...user.user_metadata,
-          full_name: fullName.trim(),
-          name: fullName.trim(),
+    const cleanName = fullName.trim();
+
+    const { error: profileError } = await supabaseAdmin
+      .from('profiles')
+      .upsert(
+        {
+          id: user.id,
+          full_name: cleanName,
         },
-      });
+        {
+          onConflict: 'id',
+        }
+      );
 
     if (profileError) throw profileError;
 
-    // Add the user to the exact invited workspace
+    const { error: metadataError } =
+      await supabaseAdmin.auth.admin.updateUserById(user.id, {
+        user_metadata: {
+          ...user.user_metadata,
+          full_name: cleanName,
+          name: cleanName,
+        },
+      });
+
+    if (metadataError) throw metadataError;
+
     const { error: membershipError } = await supabaseAdmin
       .from('workspace_members')
       .upsert(
@@ -410,13 +460,10 @@ app.post('/api/invitations/accept', authenticateUser, async (req, res) => {
 
     if (membershipError) throw membershipError;
 
-    // Mark only this pending invitation as accepted
     const { data: acceptedInvitation, error: updateError } =
       await supabaseAdmin
         .from('workspace_invitations')
-        .update({
-          status: 'accepted',
-        })
+        .update({ status: 'accepted' })
         .eq('id', invitation.id)
         .eq('status', 'pending')
         .select('id')
@@ -447,7 +494,6 @@ app.post('/api/invitations/accept', authenticateUser, async (req, res) => {
   }
 });
 
-// Unknown routes
 app.use((req, res) => {
   res.status(404).json({
     success: false,
@@ -455,7 +501,6 @@ app.use((req, res) => {
   });
 });
 
-// Start server
 app.listen(PORT, () => {
   console.log(`🚀 Orbit backend running at http://localhost:${PORT}`);
 });
